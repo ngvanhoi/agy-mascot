@@ -440,14 +440,15 @@ test('injected runtime + UI: right-click menu, individual toggles, off restore d
   assert.equal(ctx.__agyMascotOnly.getUi().isOpen(), true);
 
   // 6. Click individual "Whale" row -> turns ON only whale ('r:w1'), hides restore dot!
-  const whaleRow = pop.children.find((c) => c.getAttribute('data-pet') === 'w');
+  const allRows = pop.children.filter((c) => c.className === 'sec').flatMap((s) => s.children);
+  const whaleRow = allRows.find((c) => c.getAttribute('data-pet') === 'w');
   whaleRow.dispatchClick();
   assert.equal(lastRigState.mascot, 'r:w1');
   assert.deepEqual(savedFromUi[savedFromUi.length - 1], { mascot: 'r:w1', winter: true });
   assert.equal(card1.children.find((c) => c.id === 'agy-mascot-restore-btn'), undefined, 'restore dot disappears once mascot is ON');
 
   // 7. Click Winter row -> toggles winter to false
-  const winterRow = pop.children.find((c) => c.getAttribute('data-winter') === '1');
+  const winterRow = allRows.find((c) => c.getAttribute('data-winter') === '1');
   winterRow.dispatchClick();
   assert.equal(lastRigState.winter, false);
   assert.deepEqual(savedFromUi[savedFromUi.length - 1], { mascot: 'r:w1', winter: false });

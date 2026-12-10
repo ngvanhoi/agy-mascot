@@ -21,8 +21,8 @@ html[data-ag-cs-style] {
   position: absolute; right: 8px; bottom: calc(100% + 4px); z-index: 22;
   width: 20px; height: 20px; padding: 0; border-radius: 999px;
   display: grid; place-items: center; cursor: pointer;
-  font-size: 9px; line-height: 1; color: #d97757;
-  background: rgba(128, 128, 140, 0.14); border: 1px solid rgba(128, 128, 140, 0.24);
-  opacity: 0.34; transition: opacity .15s ease, transform .15s ease;
+  font-size: 8px; line-height: 1; color: var(--muted-foreground, #87888f);
+  background: var(--card, #131317); border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  opacity: 0.45; transition: opacity .15s ease, color .15s ease, border-color .15s ease;
 }
-.agy-mascot-restore-btn:hover { opacity: 0.95; transform: scale(1.08); }
+.agy-mascot-restore-btn:hover { opacity: 1; color: var(--foreground, #ffffff); border-color: color-mix(in srgb, var(--foreground, #ffffff) 20%, transparent); }

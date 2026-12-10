@@ -23,7 +23,10 @@ Then close and reopen Antigravity once so it launches with `--remote-debugging-p
 
 ## Configuration
 
-Edit `~/.gemini/config/plugins/agy-mascot/config.json` (changes apply live automatically without restarting Antigravity):
+- **In-app Mini UI (no extra toolbar buttons):**
+  - **Right-click any mascot** above the chat input to open the Shadow-DOM settings popover (toggle **Crab / Cat / Dragon / Whale / Minis** individually, toggle **Winter Hat & Scarf**, or pick quick presets `Off / Duo / Quad / Full`). Changes save directly to `config.json` via CDP binding.
+  - When all mascots are turned **Off**, a subtle restore dot (`●`) appears at the top-right corner of the chat input so you can turn them back on anytime.
+- **Or edit `~/.gemini/config/plugins/agy-mascot/config.json` directly** (changes apply live automatically without restarting Antigravity):
 
 ```json
 {
@@ -32,7 +35,7 @@ Edit `~/.gemini/config/plugins/agy-mascot/config.json` (changes apply live autom
 }
 ```
 
-- `"mascot"`: `"crab"` | `"minis"` | `"quad"` | `"quad-minis"` | `"off"`
+- `"mascot"`: `"crab"` | `"minis"` | `"quad"` | `"quad-minis"` | `"off"` (or custom subsets like `"r:k1,w1"`)
 - `"winter"`: `true` | `false`
 
 ## Test

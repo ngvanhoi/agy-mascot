@@ -17,7 +17,7 @@ fi
 
 mkdir -p "$TARGET_DIR"
 if [ "$SRC_DIR" != "$TARGET_DIR" ]; then
-  for f in daemon.cjs dual-mascot-rig.js mascot-winter-decor.js mascot.css uninstall.sh install.sh package.json LICENSE THIRD_PARTY_NOTICES.md README.md test.cjs; do
+  for f in daemon.cjs dual-mascot-rig.js mascot-winter-decor.js mascot-ui.js mascot.css uninstall.sh install.sh package.json LICENSE THIRD_PARTY_NOTICES.md README.md test.cjs; do
     if [ -f "$SRC_DIR/$f" ]; then
       cp "$SRC_DIR/$f" "$TARGET_DIR/$f"
     fi

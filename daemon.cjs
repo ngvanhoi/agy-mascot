@@ -15,11 +15,13 @@ const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT_FILE = path.join(os.homedir(), '.config', 'Antigravity', 'DevToolsActivePort');
 const MAX_LOG_BYTES = 32 * 1024;
 const POLL_MS = 10_000;
-const VALID_MASCOT_RE = /^(?:off|crab|dual|minis|quad|quad-minis|r:(?:[ckdw][0-4](?:,[ckdw][0-4])*)?(?:\+m)?)$/;
+const BINDING_NAME = '__agyMascotSave';
+const VALID_MASCOT_RE = /^(?:off|crab|dual|minis|quad|quad-minis|r:(?:[ckdw][1-4](?:,[ckdw][1-4])*(?:\+m)?|\+m))$/;
 
 const CSS_TEXT = fs.readFileSync(path.join(ROOT, 'mascot.css'), 'utf8');
 const WINTER_JS = fs.readFileSync(path.join(ROOT, 'mascot-winter-decor.js'), 'utf8');
 const RIG_JS = fs.readFileSync(path.join(ROOT, 'dual-mascot-rig.js'), 'utf8');
+const UI_JS = fs.readFileSync(path.join(ROOT, 'mascot-ui.js'), 'utf8');
 
 function log(msg, logFile = LOG_FILE) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -49,6 +51,14 @@ function readConfig(configFile = CONFIG_FILE) {
   }
 }
 
+function writeConfigAtomic(cfg, configFile = CONFIG_FILE) {
+  const clean = normalizeConfig(cfg);
+  const tmp = `${configFile}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, configFile);
+  return clean;
+}
+
 function readPort(portFile = PORT_FILE) {
   try {
     const first = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]?.trim();
@@ -70,16 +80,16 @@ function isPidAlive(pid) {
   }
 }
 
+const LOCAL_HOST_URL_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/|file:\/\/|vscode-file:\/\/)/i;
+
 function filterAntigravityTargets(items) {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (t) =>
-      t &&
-      t.type === 'page' &&
-      typeof t.webSocketDebuggerUrl === 'string' &&
-      !String(t.url || '').startsWith('devtools://') &&
-      (/antigravity/i.test(String(t.title || '')) || /workbench|index\.html/i.test(String(t.url || '')))
-  );
+  return items.filter((t) => {
+    if (!t || t.type !== 'page' || typeof t.webSocketDebuggerUrl !== 'string') return false;
+    const url = String(t.url || '');
+    if (!LOCAL_HOST_URL_RE.test(url)) return false;
+    return /antigravity/i.test(String(t.title || '')) || /workbench|index\.html/i.test(url);
+  });
 }
 
 async function listTargets(port) {
@@ -88,7 +98,7 @@ async function listTargets(port) {
   return filterAntigravityTargets(await res.json());
 }
 
-function cdpEval(wsUrl, expression) {
+function cdpEvalOneShot(wsUrl, expression) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     const timer = setTimeout(() => {
@@ -116,6 +126,85 @@ function cdpEval(wsUrl, expression) {
       reject(err);
     });
   });
+}
+
+// Persistent per-target CDP session: supports Runtime.addBinding for instant UI->config.json saves
+function createTargetSession(wsUrl, handlers = {}) {
+  const ws = new WebSocket(wsUrl);
+  let nextId = 1;
+  let closed = false;
+  const pending = new Map();
+
+  const ready = new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('CDP connect timeout')), 5000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); });
+    ws.addEventListener('error', (err) => { clearTimeout(t); reject(err); });
+  });
+
+  function send(method, params = {}) {
+    if (closed) return Promise.reject(new Error('CDP session closed'));
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 5000);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || 'CDP error'));
+      else if (msg.result?.exceptionDetails) p.reject(new Error(msg.result.exceptionDetails.text || 'Eval error'));
+      else p.resolve(msg.result?.result !== undefined ? msg.result.result.value : msg.result);
+      return;
+    }
+    if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === BINDING_NAME) {
+      handlers.onSave?.(msg.params.payload);
+    } else if (msg.method === 'Runtime.executionContextCreated') {
+      handlers.onContextCreated?.();
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    closed = true;
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('CDP session closed'));
+    }
+    pending.clear();
+    handlers.onClose?.();
+  });
+
+  ws.addEventListener('error', () => {});
+
+  return {
+    ready,
+    isOpen: () => !closed && ws.readyState === 1,
+    async initBinding() {
+      await ready;
+      await send('Runtime.enable');
+      await send('Runtime.addBinding', { name: BINDING_NAME });
+    },
+    eval: (expression) => send('Runtime.evaluate', { expression, returnByValue: true }),
+    close() {
+      closed = true;
+      try { ws.close(); } catch {}
+    },
+  };
 }
 
 function buildUpdateExpression(cfg) {
@@ -147,21 +236,24 @@ function buildMountExpression(cfg) {
     }
     ${WINTER_JS}
     ${RIG_JS}
+    ${UI_JS}
 
     let stateCfg = cfg;
     let stage = null;
     let rig = null;
     let anchor = null;
+    let ui = null;
     let observer = null;
     let statusTimer = null;
     let syncTimer = 0;
     let lastStreaming = false;
+    let isLightTheme = false;
 
     function syncThemeAttr() {
       try {
         const cls = (html.className + ' ' + (doc.body?.className || '')).toLowerCase();
-        const isLight = cls.includes('light') && !cls.includes('dark');
-        if (isLight) html.setAttribute('data-ag-cs-theme', 'light');
+        isLightTheme = cls.includes('light') && !cls.includes('dark');
+        if (isLightTheme) html.setAttribute('data-ag-cs-theme', 'light');
         else html.removeAttribute('data-ag-cs-theme');
       } catch {}
     }
@@ -199,29 +291,67 @@ function buildMountExpression(cfg) {
       };
     }
 
-    function unmountRig() {
+    function unmountRigOnly() {
       if (rig) { try { (rig.dispose || rig.destroy)?.call(rig); } catch {} rig = null; }
       if (stage) { try { stage.remove(); } catch {} stage = null; }
-      if (anchor) { try { anchor.removeAttribute('data-ag-cs-crab-anchor'); } catch {} anchor = null; }
       html.removeAttribute('data-ag-cs-has-crab');
     }
 
+    function ensureUi(card) {
+      const uiMod = window.__agyMascotUi;
+      if (!ui && uiMod && typeof uiMod.createMascotUi === 'function') {
+        ui = uiMod.createMascotUi({
+          doc,
+          win: window,
+          initialCfg: stateCfg,
+          anchorEl: card,
+          isLight: isLightTheme,
+          onChange(nextCfg) {
+            stateCfg = nextCfg;
+            sync(true);
+            try {
+              if (typeof window.${BINDING_NAME} === 'function') {
+                window.${BINDING_NAME}(JSON.stringify(nextCfg));
+              }
+            } catch {}
+          },
+        });
+      } else if (ui) {
+        ui.update(stateCfg, { anchorEl: card, isLight: isLightTheme });
+      }
+    }
+
+    function isAnchorHealthy() {
+      if (!anchor || !anchor.isConnected) return false;
+      if (stateCfg.mascot === 'off') return Boolean(ui);
+      return Boolean(stage && stage.parentElement === anchor && rig);
+    }
+
     function sync(forceStateUpdate = false) {
-      if (!stateCfg || stateCfg.mascot === 'off') {
-        unmountRig();
-        return;
-      }
-      // Fast path: anchor still mounted & no config/streaming change -> zero layout reflow
-      if (!forceStateUpdate && anchor && anchor.isConnected && stage && stage.parentElement === anchor && rig) {
-        return;
-      }
+      if (!forceStateUpdate && isAnchorHealthy()) return;
+
       const card = findComposerCard();
       if (!card) {
-        if (stage && !stage.isConnected) unmountRig();
+        if (stage && !stage.isConnected) unmountRigOnly();
+        if (ui) ui.update(stateCfg, { anchorEl: null, isLight: isLightTheme });
         return;
       }
+
       syncThemeAttr();
       html.setAttribute('data-ag-cs-style', '1');
+
+      if (anchor !== card) {
+        if (anchor) { try { anchor.removeAttribute('data-ag-cs-crab-anchor'); } catch {} }
+        card.setAttribute('data-ag-cs-crab-anchor', 'composer');
+        anchor = card;
+      }
+
+      if (!stateCfg || stateCfg.mascot === 'off') {
+        unmountRigOnly();
+        ensureUi(card);
+        return;
+      }
+
       html.setAttribute('data-ag-cs-has-crab', '1');
       if (!stage) {
         stage = doc.createElement('div');
@@ -229,12 +359,11 @@ function buildMountExpression(cfg) {
         stage.setAttribute('data-mascot-stage', 'true');
         stage.setAttribute('aria-hidden', 'true');
       }
-      if (anchor !== card || stage.parentElement !== card) {
-        if (anchor) { try { anchor.removeAttribute('data-ag-cs-crab-anchor'); } catch {} }
+      if (stage.parentElement !== card) {
         card.setAttribute('data-ag-cs-crab-anchor', 'composer');
         card.appendChild(stage);
-        anchor = card;
       }
+
       const rigState = buildRigState(lastStreaming);
       const mod = window.__agDualMascotRig;
       const mountFn = mod && (mod.mountDualMascotStage || mod.createDualMascotRig);
@@ -243,10 +372,12 @@ function buildMountExpression(cfg) {
       } else if (rig && typeof rig.setState === 'function') {
         try { rig.setState(rigState); } catch {}
       }
+
+      ensureUi(card);
     }
 
     function scheduleSync() {
-      if (anchor && anchor.isConnected && stage && stage.parentElement === anchor && rig) return;
+      if (isAnchorHealthy()) return;
       if (syncTimer) return;
       syncTimer = setTimeout(() => {
         syncTimer = 0;
@@ -256,10 +387,11 @@ function buildMountExpression(cfg) {
 
     function pollLightweightState() {
       if (doc.hidden) return;
-      if (!anchor || !anchor.isConnected || !stage || stage.parentElement !== anchor) {
+      if (!isAnchorHealthy()) {
         sync(false);
         return;
       }
+      if (stateCfg.mascot === 'off') return;
       const nowStreaming = Boolean(doc.querySelector('[data-testid="input-cancel-button"]'));
       if (nowStreaming !== lastStreaming) {
         lastStreaming = nowStreaming;
@@ -276,7 +408,9 @@ function buildMountExpression(cfg) {
       if (observer) { try { observer.disconnect(); } catch {} observer = null; }
       if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
-      unmountRig();
+      if (ui) { try { ui.destroy(); } catch {} ui = null; }
+      unmountRigOnly();
+      if (anchor) { try { anchor.removeAttribute('data-ag-cs-crab-anchor'); } catch {} anchor = null; }
       html.removeAttribute('data-ag-cs-style');
       html.removeAttribute('data-ag-cs-theme');
       const st = doc.getElementById('agy-mascot-only-css');
@@ -289,7 +423,7 @@ function buildMountExpression(cfg) {
     statusTimer = setInterval(pollLightweightState, 1500);
     sync(true);
 
-    window.__agyMascotOnly = { update, destroy, sync };
+    window.__agyMascotOnly = { update, destroy, sync, getUi: () => ui };
     return 'mounted';
   })()`;
 }
@@ -298,53 +432,88 @@ async function syncTargets(state, forceCheck = false, deps = {}) {
   const _readPort = deps.readPort || readPort;
   const _listTargets = deps.listTargets || listTargets;
   const _readConfig = deps.readConfig || readConfig;
-  const _cdpEval = deps.cdpEval || cdpEval;
+  const _writeConfig = deps.writeConfig || writeConfigAtomic;
+  const _createSession = deps.createSession || createTargetSession;
   const _log = deps.log || log;
+  const _onTrigger = deps.onTrigger || (() => {});
 
   const port = _readPort();
   if (!port) return;
   if (port !== state.lastPort) {
     state.lastPort = port;
+    for (const s of state.sessions.values()) s.close();
+    state.sessions.clear();
     state.knownTargets.clear();
   }
+
   let targets = [];
   try { targets = await _listTargets(port); } catch { return; }
 
   const cfg = _readConfig();
   const cfgSig = JSON.stringify(cfg);
   const liveIds = new Set(targets.map((t) => t.id));
-  for (const id of state.knownTargets.keys()) {
-    if (!liveIds.has(id)) state.knownTargets.delete(id);
+  for (const id of [...state.knownTargets.keys()]) {
+    if (!liveIds.has(id)) {
+      state.sessions.get(id)?.close();
+      state.sessions.delete(id);
+      state.knownTargets.delete(id);
+    }
   }
 
   for (const t of targets) {
     const prevSig = state.knownTargets.get(t.id);
+    let sess = state.sessions.get(t.id);
+
     try {
-      // Already mounted with same config: do a tiny alive probe to recover from page reloads (Ctrl+R)
+      if (!sess || !sess.isOpen()) {
+        sess = _createSession(t.webSocketDebuggerUrl, {
+          onSave(payload) {
+            try {
+              const saved = _writeConfig(JSON.parse(String(payload)));
+              const savedSig = JSON.stringify(saved);
+              state.knownTargets.set(t.id, savedSig);
+              _log(`[ui] saved config (mascot=${saved.mascot}, winter=${saved.winter})`);
+              // Sync any other open Antigravity windows
+              if (state.sessions.size > 1) _onTrigger(true);
+            } catch (err) {
+              _log(`[err] save failed: ${err.message}`);
+            }
+          },
+          onContextCreated() {
+            // Automatic reload recovery (Ctrl+R)
+            setTimeout(() => _onTrigger(false), 350);
+          },
+          onClose() {
+            if (state.sessions.get(t.id) === sess) state.sessions.delete(t.id);
+            state.knownTargets.delete(t.id);
+          },
+        });
+        await sess.initBinding();
+        state.sessions.set(t.id, sess);
+      }
+
       if (!forceCheck && prevSig === cfgSig) {
-        const alive = await _cdpEval(t.webSocketDebuggerUrl, 'Boolean(window.__agyMascotOnly)');
+        const alive = await sess.eval('Boolean(window.__agyMascotOnly)');
         if (alive) continue;
-        // Page reloaded! Fall through to remount.
       }
-      // Try lightweight update first if we already mounted this target and config changed
-      if (prevSig && prevSig !== cfgSig) {
-        const res = await _cdpEval(t.webSocketDebuggerUrl, buildUpdateExpression(cfg));
+
+      if (prevSig) {
+        const res = await sess.eval(buildUpdateExpression(cfg));
         if (res === 'updated') {
           state.knownTargets.set(t.id, cfgSig);
-          _log(`[ok] updated "${t.title}" (mascot=${cfg.mascot}, winter=${cfg.winter})`);
-          continue;
-        }
-      } else if (prevSig && forceCheck) {
-        const res = await _cdpEval(t.webSocketDebuggerUrl, buildUpdateExpression(cfg));
-        if (res === 'updated') {
-          state.knownTargets.set(t.id, cfgSig);
+          if (prevSig !== cfgSig) {
+            _log(`[ok] updated "${t.title}" (mascot=${cfg.mascot}, winter=${cfg.winter})`);
+          }
           continue;
         }
       }
-      const status = await _cdpEval(t.webSocketDebuggerUrl, buildMountExpression(cfg));
+
+      const status = await sess.eval(buildMountExpression(cfg));
       state.knownTargets.set(t.id, cfgSig);
       _log(`[ok] ${status} "${t.title}" (mascot=${cfg.mascot}, winter=${cfg.winter})`);
     } catch (err) {
+      sess?.close();
+      state.sessions.delete(t.id);
       state.knownTargets.delete(t.id);
       _log(`[err] ${t.title}: ${err.message}`);
     }
@@ -357,7 +526,7 @@ async function removeFromLivePages() {
   let targets = [];
   try { targets = await listTargets(port); } catch { return; }
   for (const t of targets) {
-    try { await cdpEval(t.webSocketDebuggerUrl, 'window.__agyMascotOnly?.destroy?.(); true'); } catch {}
+    try { await cdpEvalOneShot(t.webSocketDebuggerUrl, 'window.__agyMascotOnly?.destroy?.(); true'); } catch {}
   }
 }
 
@@ -399,14 +568,16 @@ async function main() {
     return;
   }
   if (args.has('--once')) {
-    await syncTargets({ lastPort: null, knownTargets: new Map() }, true);
+    const state = { lastPort: null, knownTargets: new Map(), sessions: new Map() };
+    await syncTargets(state, true);
+    for (const s of state.sessions.values()) s.close();
     return;
   }
 
   fs.writeFileSync(PID_FILE, String(process.pid));
   log(`Daemon started (pid=${process.pid})`);
 
-  const state = { lastPort: null, knownTargets: new Map() };
+  const state = { lastPort: null, knownTargets: new Map(), sessions: new Map() };
   let busy = false;
   let pendingForce = false;
 
@@ -417,7 +588,7 @@ async function main() {
     }
     busy = true;
     try {
-      await syncTargets(state, force);
+      await syncTargets(state, force, { onTrigger: (f) => void trigger(f) });
     } finally {
       busy = false;
       if (pendingForce) {
@@ -428,7 +599,6 @@ async function main() {
     }
   };
 
-  // Watch parent directory so atomic-save editors (write temp + rename) never break the watcher
   let cfgDebounce = null;
   let cfgWatcher = null;
   try {
@@ -456,6 +626,8 @@ async function main() {
     if (cfgDebounce) clearTimeout(cfgDebounce);
     try { cfgWatcher?.close(); } catch {}
     try { portWatcher?.close(); } catch {}
+    for (const s of state.sessions.values()) s.close();
+    state.sessions.clear();
     try {
       const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
       if (pid === process.pid) fs.unlinkSync(PID_FILE);
@@ -478,6 +650,7 @@ if (require.main === module) {
 module.exports = {
   normalizeConfig,
   readConfig,
+  writeConfigAtomic,
   readPort,
   isPidAlive,
   filterAntigravityTargets,
@@ -486,4 +659,5 @@ module.exports = {
   syncTargets,
   log,
   MAX_LOG_BYTES,
+  BINDING_NAME,
 };
